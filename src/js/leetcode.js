@@ -284,14 +284,17 @@ const upload = (
     useLanguageFolder,
   );
 
-  /* Define Payload */
-  let data = {
-    message: commitMsg,
-    content: code,
-    sha,
-  };
-
-  data = JSON.stringify(data);
+  /* Define Payload. Per the GitHub Contents API:
+     - When creating a new file: `sha` MUST be omitted entirely.
+     - When updating an existing file: `sha` MUST be the current blob SHA.
+     Sending `"sha": ""` causes GitHub to treat the request as an update with
+     an empty SHA, which fails with 409 Conflict even when the file doesn't
+     exist yet. Only include `sha` when we have a real value. */
+  const payload = { message: commitMsg, content: code };
+  if (sha) {
+    payload.sha = sha;
+  }
+  const data = JSON.stringify(payload);
 
   let options = {
     method: 'PUT',
@@ -490,9 +493,19 @@ function uploadGit(
         );
       }
     })
-    .catch(err => {
-      if (err.message === '409') {
-        return getUpdatedData(
+    .catch(async err => {
+      if (err.message !== '409') {
+        throw err;
+      }
+      // 409 means either:
+      //   (a) the SHA we sent is stale (the file was updated since we read it), or
+      //   (b) we're racing another PUT to the same repo (Promise.all fires
+      //       multiple commits concurrently and only one wins per HEAD).
+      // Refetch the file: if it exists, retry with the latest SHA; if it
+      // doesn't exist (case b on a brand-new file), retry as a fresh create
+      // with no SHA.
+      try {
+        const data = await getUpdatedData(
           token,
           hook,
           problemName,
@@ -500,26 +513,36 @@ function uploadGit(
           useDifficultyFolder,
           useLanguageFolder,
         );
-      } else {
-        throw err;
-      }
-    })
-    .then(data =>
-      data != null
-        ? upload(
+        return upload(
+          token,
+          hook,
+          code,
+          problemName,
+          fileName,
+          data.sha,
+          commitMsg,
+          cb,
+          useDifficultyFolder,
+          useLanguageFolder,
+        );
+      } catch (lookupErr) {
+        if (lookupErr.message === '404') {
+          return upload(
             token,
             hook,
             code,
             problemName,
             fileName,
-            data.sha,
+            '',
             commitMsg,
             cb,
             useDifficultyFolder,
             useLanguageFolder,
-          )
-        : undefined,
-    );
+          );
+        }
+        throw lookupErr;
+      }
+    });
 }
 
 /* Gets updated GitHub data for the specific file in repo in question */
@@ -549,18 +572,14 @@ async function getUpdatedData(
     },
   };
 
-return fetch(URL, options)
-  .then(res => {
+  return fetch(URL, options).then(res => {
     if (res.status === 200 || res.status === 201) {
       return res.json();
-    } else {
-      console.log(`Fetch failed with status: ${res.status}`);
-      return {};
     }
-  })
-  .catch(err => {
-    console.log(`Fetch error: ${err.message}`);
-    return {};
+    // Surface the HTTP status so callers can react (e.g. 404 → initialise
+    // README, 409 → refetch SHA & retry). Previously we swallowed every
+    // error and returned `{}`, which made the recovery paths dead code.
+    throw new Error(String(res.status));
   });
 }
 
@@ -593,10 +612,6 @@ function addLeadingZeros(title) {
     return '0'.repeat(4 - len) + title;
   }
   return title;
-}
-
-function formatStats(time, timePercentile, space, spacePercentile) {
-  return `Time: ${time} (${timePercentile}%), Space: ${space} (${spacePercentile}%) - LeetHub`;
 }
 
 function getGitIcon() {
@@ -900,18 +915,23 @@ LeetCodeV1.prototype.getSuccessStateAndUpdate = function () {
 
   return false;
 };
-/* Parser function for time/space stats */
+/* Parser function for time/space stats. Returns the same object shape as
+   LeetCodeV2 so the loader can build the commit message uniformly. The
+   loader appends `%` to the percentile values, so we strip a trailing %
+   here to avoid a double symbol in the final commit message. */
+const stripTrailingPercent = value => String(value ?? '').replace(/%\s*$/, '');
 LeetCodeV1.prototype.parseStats = function () {
   const probStats = document.getElementsByClassName('data__HC-i');
   if (!checkElem(probStats)) {
     return null;
   }
-  const time = probStats[0].textContent;
-  const timePercentile = probStats[1].textContent;
-  const space = probStats[2].textContent;
-  const spacePercentile = probStats[3].textContent;
-
-  return `Time: ${time} (${timePercentile}), Space: ${space} (${spacePercentile}) - LeetHub`;
+  return {
+    time: probStats[0].textContent,
+    timePercentile: stripTrailingPercent(probStats[1].textContent),
+    space: probStats[2].textContent,
+    spacePercentile: stripTrailingPercent(probStats[3].textContent),
+    problemTopic: 'UNKNOWN',
+  };
 };
 /* Parser function for the question, question title, question difficulty, and tags */
 LeetCodeV1.prototype.parseQuestion = function () {
@@ -1157,6 +1177,37 @@ query submissionDetails($submissionId: ID!) {
     .then(res => res.json())
     .then(res => res.data.question);
   this.questionDetails = questionDetailsData;
+
+  // Fetch the user's per-question notes. LeetCode stores notes against the
+  // question (not the submission), so we need a separate query. The CN
+  // schema doesn't expose `question.note`, so skip there and let the
+  // V1-style DOM scrape handle it (callers fall back to '' otherwise).
+  this.questionNote = null;
+  if (!isCN) {
+    try {
+      const questionNoteQuery = {
+        query:
+          '\n    query questionNote($titleSlug: String!) {\n  question(titleSlug: $titleSlug) {\n    questionId\n    note\n  }\n}\n',
+        variables: { titleSlug: this.submissionData.question.titleSlug },
+        operationName: 'questionNote',
+      };
+      const questionNoteOptions = {
+        method: 'POST',
+        headers: {
+          cookie: document.cookie,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(questionNoteQuery),
+      };
+      const questionNoteResponse = await fetch(
+        getLeetCodeBaseUrl() + '/graphql/',
+        questionNoteOptions,
+      ).then(res => res.json());
+      this.questionNote = questionNoteResponse?.data?.question ?? null;
+    } catch (err) {
+      console.log('LeetHub: failed to fetch questionNote', err);
+    }
+  }
 };
 LeetCodeV2.prototype.findAndUploadCode = function (
   problemName,
@@ -1216,7 +1267,21 @@ LeetCodeV2.prototype.getLanguage = function () {
   return '';
 };
 
-LeetCodeV2.prototype.getNotesIfAny = function () {};
+LeetCodeV2.prototype.getNotesIfAny = function () {
+  // 1) User notes are stored against the question, not the submission. The
+  //    `questionNote` GraphQL query is fetched in `init()` and cached on
+  //    `this.questionNote`.
+  const questionNote = this.questionNote?.note;
+  if (typeof questionNote === 'string' && questionNote.trim().length > 0) {
+    return questionNote.trim();
+  }
+  // 2) Some submissions also carry a per-submission `notes` field (rare).
+  const submissionNote = this.submissionData?.notes;
+  if (typeof submissionNote === 'string' && submissionNote.trim().length > 0) {
+    return submissionNote.trim();
+  }
+  return '';
+};
 
 LeetCodeV2.prototype.extractQuestionNumber = function () {
   return this.submissionData.question.questionFrontendId ?? this.submissionData.question.questionId;
@@ -1256,19 +1321,25 @@ LeetCodeV2.prototype.parseStats = function () {
     };
   }
 
-  // Doesn't work unless we wait for page to finish loading.
-  setTimeout(() => {}, 1000);
-  const probStats = document.getElementsByClassName('flex w-full pb-4')[0].innerText.split('\n');
-  if (!checkElem(probStats)) {
+  // DOM fallback: only used when submissionData is unavailable. The container
+  // has to be loaded already – callers should make sure parseStats is invoked
+  // after `getSuccessStateAndUpdate` returns true.
+  const statsContainer = document.getElementsByClassName('flex w-full pb-4')[0];
+  if (!statsContainer) {
+    return null;
+  }
+  const probStats = statsContainer.innerText.split('\n');
+  if (!checkElem(probStats) || probStats.length < 8) {
     return null;
   }
 
-  const time = probStats[1];
-  const timePercentile = probStats[3];
-  const space = probStats[5];
-  const spacePercentile = probStats[7];
-
-  return formatStats(time, timePercentile, space, spacePercentile);
+  return {
+    time: probStats[1],
+    timePercentile: stripTrailingPercent(probStats[3]),
+    space: probStats[5],
+    spacePercentile: stripTrailingPercent(probStats[7]),
+    problemTopic: 'UNKNOWN',
+  };
 };
 LeetCodeV2.prototype.parseQuestion = function () {
   let markdown;
@@ -1499,27 +1570,32 @@ const loader = (leetCode, suffix) => {
       }
       last_language = leetCode.getLanguage();
       
-      /* Upload README */
-      const updateReadMe = await chrome.storage.local.get('stats').then(({ stats }) => {
-        const shaExists = stats?.shas?.[problemName]?.['README.md'] !== undefined;
+      /* All GitHub writes below are intentionally sequential rather than
+         concurrent. Each PUT creates a new commit on the repo's default
+         branch; firing several at once causes HEAD to shift between them
+         and GitHub responds with 409 Conflict for everything but the lucky
+         winner. Serializing keeps the latency higher (~4 PUTs in series)
+         but avoids the race entirely. */
 
-        if (!shaExists) {
-          return uploadGit(
-            btoa(unescape(encodeURIComponent(probStatement))),
-            problemName,
-            'README.md',
-            `Create readme : ${problemName}`,
-            'upload',
-            false,
-          );
-        }
-      });
+      /* Upload per-problem README (only the first time we see this problem) */
+      const { stats: statsForReadme } = await chrome.storage.local.get('stats');
+      const readmeShaExists =
+        statsForReadme?.shas?.[problemName]?.['README.md'] !== undefined;
+      if (!readmeShaExists) {
+        await uploadGit(
+          btoa(unescape(encodeURIComponent(probStatement))),
+          problemName,
+          'README.md',
+          `Create readme : ${problemName}`,
+          'upload',
+          false,
+        );
+      }
 
-      /* Upload Notes if any*/
-      let notes = leetCode.getNotesIfAny();
-      let updateNotes;
+      /* Upload Notes if any */
+      const notes = leetCode.getNotesIfAny();
       if (notes != undefined && notes.length > 0) {
-        updateNotes = uploadGit(
+        await uploadGit(
           btoa(unescape(encodeURIComponent(notes))),
           problemName,
           'NOTES.md',
@@ -1555,15 +1631,13 @@ const loader = (leetCode, suffix) => {
       }
 
       /* Upload code to Git */
-      const updateCode = leetCode.findAndUploadCode(problemName, fileName, commitMsg, 'upload');
+      await leetCode.findAndUploadCode(problemName, fileName, commitMsg, 'upload');
 
-      /* Group problem into its relevant topics */
-      const updateRepoReadMe = updateReadmeTopicTagsWithProblem(
+      /* Group problem into its relevant topics in the repo-root README */
+      await updateReadmeTopicTagsWithProblem(
         leetCode.questionDetails?.topicTags,
-        problemName
+        problemName,
       );
-
-      await Promise.all([updateReadMe, updateNotes, updateCode, updateRepoReadMe]);
 
       uploadState.uploading = false;
       leetCode.markUploaded();
