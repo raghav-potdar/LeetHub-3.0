@@ -28,9 +28,15 @@ const localAuth = {
         var tab = tabs[0];
         chrome.tabs.remove(tab.id, function () {});
       });
-    } else {
-      // eslint-disable-next-line
-      this.requestToken(url.match(/\?code=([\w\/\-]+)/)[1]);
+      return;
+    }
+    // The pipe flag is set when we open the OAuth tab, so any github.com page
+    // visited while it's set could trigger this. Only act if the URL has the
+    // expected `?code=` query parameter; otherwise indexing into the null
+    // match would throw a TypeError.
+    const match = url.match(/\?code=([\w/-]+)/);
+    if (match && match[1]) {
+      this.requestToken(match[1]);
     }
   },
 

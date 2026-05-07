@@ -203,9 +203,20 @@ const linkRepo = (token, name) => {
   const xhr = new XMLHttpRequest();
   xhr.addEventListener('readystatechange', function () {
     if (xhr.readyState === 4) {
-      const res = JSON.parse(xhr.responseText);
       const bool = linkStatusCode(xhr.status, name);
-      console.log('🚀 ~ file: welcome.js:153 ~ bool:', bool);
+      // Only parse JSON on a successful response. Previously this was
+      // unconditional, so a non-JSON body (e.g. GitHub rate-limit HTML or
+      // an empty 5xx) would throw before the user-facing error UI in
+      // linkStatusCode could run.
+      let res = null;
+      if (xhr.status === 200) {
+        try {
+          res = JSON.parse(xhr.responseText);
+        } catch (parseErr) {
+          console.error('Failed to parse GitHub repo response:', parseErr);
+          return;
+        }
+      }
       if (xhr.status === 200) {
         // BUG FIX
         if (!bool) {
@@ -336,7 +347,7 @@ $('#hook_button').on('click', () => {
             $('#error').show();
             $('#success').hide();
           } else {
-            linkRepo(token, `${username}/${repositoryName()}`, false);
+            linkRepo(token, `${username}/${repositoryName()}`);
           }
         });
       }
@@ -352,49 +363,29 @@ $('#unlink a').on('click', () => {
 
 /* Add sync count behavior */
 $('#sync_counts').on('click', async () => {
-  //Check if linked to repo
-  chrome.storage.local.get('leethub_hook', data => {
-    const hook = data.leethub_hook;
-    if (!hook) {
-      $('#error').text('No repository linked - Please link a repository to sync counts!');
-      $('#error').show();
-      return;
-    } else {
-      $('#error').hide();
-    }
-  });
-  //Get stats
+  // Previously the validation used `return` from inside chrome.storage callbacks,
+  // which only exits the callback – the outer function kept executing with
+  // `undefined` repo/token and ended up firing fetch URLs like `/repos/undefined`.
+  // Read both values once via the promise-based API and bail out early at the
+  // outer scope when either is missing.
+  const { leethub_hook: repo, leethub_token: token } = await chrome.storage.local.get([
+    'leethub_hook',
+    'leethub_token',
+  ]);
 
-  const stats = {};
-  stats.solved = 0;
-  stats.easy = 0;
-  stats.medium = 0;
-  stats.hard = 0;
-  stats.shas = {};
+  if (!repo) {
+    $('#error').text('No repository linked - Please link a repository to sync counts!');
+    $('#error').show();
+    return;
+  }
+  if (!token) {
+    $('#error').text('No token found - Please authorize LeetHub to access your GitHub account!');
+    $('#error').show();
+    return;
+  }
+  $('#error').hide();
 
-  //Get problems solved count from linked repo
-  const repo = await chrome.storage.local.get('leethub_hook').then(({ leethub_hook }) => {
-    if (leethub_hook == null) {
-      $('#error').text('No repository linked - Please link a repository to sync counts!');
-      $('#error').show();
-      return;
-    } else {
-      $('#error').hide();
-    }
-    return leethub_hook;
-  });
-
-  //Get token from storage
-  const token = await chrome.storage.local.get('leethub_token').then(({ leethub_token }) => {
-    if (leethub_token == null) {
-      $('#error').text('No token found - Please authorize LeetHub to access your GitHub account!');
-      $('#error').show();
-      return;
-    } else {
-      $('#error').hide();
-    }
-    return leethub_token;
-  });
+  const stats = { solved: 0, easy: 0, medium: 0, hard: 0, shas: {} };
 
   // Fetch repository data using GitHub API
   const fetchRepoData = async () => {

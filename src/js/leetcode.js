@@ -327,33 +327,36 @@ const upload = (
     });
 };
 
+/* Returns a usable stats object, creating one from scratch when storage
+   has nothing or has been corrupted/truncated. The previous code used
+   `stats == {}` to detect an empty object, which is always false in JS
+   (object equality compares references), so the recovery branch was
+   effectively dead. */
+const ensureStats = stats => {
+  if (!stats || typeof stats !== 'object' || !stats.shas) {
+    return { solved: 0, easy: 0, medium: 0, hard: 0, shas: {} };
+  }
+  return stats;
+};
+
 const getAndInitializeStats = problem => {
   return chrome.storage.local.get('stats').then(({ stats }) => {
-    if (stats == null || stats == {}) {
-      // create stats object
-      stats = {};
-      stats.solved = 0;
-      stats.easy = 0;
-      stats.medium = 0;
-      stats.hard = 0;
-      stats.shas = {};
+    const result = ensureStats(stats);
+    if (problem && result.shas[problem] == null) {
+      result.shas[problem] = {};
     }
-
-    if (stats.shas[problem] == null) {
-      stats.shas[problem] = {};
-    }
-
-    return stats;
+    return result;
   });
 };
 
 const incrementStats = () => {
   return chrome.storage.local.get('stats').then(({ stats }) => {
-    stats.solved += 1;
-    stats.easy += difficulty === 'Easy' ? 1 : 0;
-    stats.medium += difficulty === 'Medium' ? 1 : 0;
-    stats.hard += difficulty === 'Hard' ? 1 : 0;
-    return chrome.storage.local.set({ stats });
+    const next = ensureStats(stats);
+    next.solved += 1;
+    next.easy += difficulty === 'Easy' ? 1 : 0;
+    next.medium += difficulty === 'Medium' ? 1 : 0;
+    next.hard += difficulty === 'Hard' ? 1 : 0;
+    return chrome.storage.local.set({ stats: next });
   });
 };
 
@@ -701,8 +704,10 @@ document.addEventListener('click', event => {
         oldPath === window.location.pathname.substring(0, oldPath.length) &&
         !Number.isNaN(window.location.pathname.charAt(oldPath.length))
       ) {
+        // getMonth() is 0-indexed (0=Jan), so add 1 for human-readable
+        // dates – matches the convention used in getTodaysDate().
         const date = new Date();
-        const currentDate = `${date.getDate()}/${date.getMonth()}/${date.getFullYear()} at ${date.getHours()}:${date.getMinutes()}`;
+        const currentDate = `${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear()} at ${date.getHours()}:${date.getMinutes()}`;
         const addition = `[Discussion Post (created on ${currentDate})](${window.location})  \n`;
         const problemName = window.location.pathname.split('/')[2]; // must be true.
 
