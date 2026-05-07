@@ -1691,6 +1691,41 @@ setTimeout(() => {
 
 
 /**
+ * Resolves the user's repo default branch (lazy + cached). Falls back to
+ * 'main' if the lookup fails. The cache key is namespaced by hook so that
+ * relinking to a different repo doesn't poison the value.
+ *
+ * @param {string} hook - github hook (username/repo).
+ * @returns {Promise<string>} default branch name.
+ */
+async function getRepoDefaultBranch(hook) {
+  const cacheKey = `leethub_branch_${hook}`;
+  const cached = await chrome.storage.local.get(cacheKey);
+  if (cached[cacheKey]) {
+    return cached[cacheKey];
+  }
+  try {
+    const { leethub_token } = await chrome.storage.local.get('leethub_token');
+    if (!leethub_token) return 'main';
+    const res = await fetch(`https://api.github.com/repos/${hook}`, {
+      headers: {
+        Authorization: `token ${leethub_token}`,
+        Accept: 'application/vnd.github.v3+json',
+      },
+    });
+    if (res.ok) {
+      const { default_branch: branch } = await res.json();
+      const resolved = branch || 'main';
+      await chrome.storage.local.set({ [cacheKey]: resolved });
+      return resolved;
+    }
+  } catch (_e) {
+    /* fall through to default */
+  }
+  return 'main';
+}
+
+/**
  * @param {string} topic - Topic to which the problem will be added.
  * @param {string} markdownFile - The markdown file content.
  * @param {string} hook - github hook (username/repo).
@@ -1721,7 +1756,8 @@ async function appendProblemToReadme(topic, markdownFile, hook, problem) {
     : `${filePath}`;
   }
 
-  const url = `https://github.com/${hook}/tree/main/${path}`;
+  const branch = await getRepoDefaultBranch(hook);
+  const url = `https://github.com/${hook}/tree/${encodeURIComponent(branch)}/${path}`;
 
   const topicHeader = `## ${topic}`;
   const topicTableHeader = `\n${topicHeader}\n| Problem Name | Difficulty |\n| ------- | ------- |\n`;
@@ -1890,7 +1926,13 @@ async function questionSlugToProblemName(questionSlug) {
   };
 
   try {
-    const response = await fetch('https://leetcode.com/graphql/', questionDetailsOptions);
+    // Hit whichever LeetCode origin the user is currently on (leetcode.com or
+    // leetcode.cn). Hardcoding leetcode.com here previously broke
+    // auto-commit-solution-post for CN users (issue #81).
+    const response = await fetch(
+      `${getLeetCodeBaseUrl()}/graphql/`,
+      questionDetailsOptions,
+    );
     const data = await response.json();
     const questionDetails = data.data.question;
 
