@@ -79,16 +79,6 @@ function getTime() {
 
   return `${formattedHours}-${formattedMinutes}-${formattedSeconds}`;
 }
-/* returns the corresponding language from language extension */
-function getLanguageFromExtension(extension) {
-  if (extension === null || extension === undefined) {
-    return null;
-  }
-  const language = Object.keys(languages).find(key => languages[key] === extension);
-  console.log(language);
-  return language || null;
-}
-
 /**
  * Constructs the full GitHub API URL to upload a file to a specific path in the repository.
  *
@@ -1769,7 +1759,7 @@ async function getRepoDefaultBranch(hook) {
       await chrome.storage.local.set({ [cacheKey]: resolved });
       return resolved;
     }
-  } catch (_e) {
+  } catch {
     /* fall through to default */
   }
   return 'main';
@@ -2085,8 +2075,8 @@ async function getLastCommitMessage(problemName) {
           }
         }
       }
-    } catch (apiError) {
-      // Silently handle API errors
+    } catch {
+      /* Silently swallow API errors and fall through to the default message */
     }
     return 'Add solution post - LeetHub';
   } catch (error) {
