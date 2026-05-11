@@ -304,9 +304,35 @@ const upload = (
   let updatedSha;
 
   return fetch(URL, options)
-    .then(res => {
+    .then(async res => {
       if (res.status === 200 || res.status === 201) {
         return res.json();
+      }
+      if (res.status === 422) {
+        // File already exists on GitHub but our local stats cache has no SHA
+        // (e.g. first run, stats cleared, or repo pre-populated). Fetch the
+        // current blob SHA and retry the PUT as an update.
+        console.log(`[LeetHub] 422 on ${filename} — fetching current SHA to retry…`);
+        const existing = await fetch(URL, {
+          method: 'GET',
+          headers: {
+            Authorization: `token ${token}`,
+            Accept: 'application/vnd.github.v3+json',
+          },
+        }).then(r => r.json());
+        const existingSha = existing?.sha;
+        if (!existingSha) {
+          throw new Error(`422 (no SHA retrievable for ${filename})`);
+        }
+        payload.sha = existingSha;
+        const retryRes = await fetch(URL, {
+          ...options,
+          body: JSON.stringify(payload),
+        });
+        if (retryRes.status === 200 || retryRes.status === 201) {
+          return retryRes.json();
+        }
+        throw new Error(retryRes.status);
       }
       throw new Error(res.status);
     })
@@ -1210,12 +1236,17 @@ query submissionDetails($submissionId: ID!) {
     },
     body: JSON.stringify(questionDetailsQuery),
   };
-  const questionDetailsData = await fetch(
-    getLeetCodeBaseUrl() + '/graphql/',
-    questionDetailsOptions,
-  )
-    .then(res => res.json())
-    .then(res => res.data.question);
+  let questionDetailsData = null;
+  try {
+    questionDetailsData = await fetch(
+      getLeetCodeBaseUrl() + '/graphql/',
+      questionDetailsOptions,
+    )
+      .then(res => res.json())
+      .then(res => res?.data?.question ?? null);
+  } catch (err) {
+    console.log('LeetHub: failed to fetch questionDetails', err);
+  }
   this.questionDetails = questionDetailsData;
 
   // Fetch the user's per-question notes. LeetCode stores notes against the
@@ -1592,6 +1623,17 @@ const loader = (leetCode, suffix) => {
       // For v2, query LeetCode API for submission results
       await leetCode.init();
 
+      // Only push accepted submissions. statusCode 10 = Accepted on leetcode.com;
+      // CN submissions don't expose statusCode so the check is skipped for them.
+      const submissionStatusCode = leetCode.submissionData?.statusCode;
+      if (submissionStatusCode !== undefined && submissionStatusCode !== 10) {
+        console.log(`LeetHub: Skipping push for non-accepted submission (statusCode: ${submissionStatusCode})`);
+        uploadState.uploading = false;
+        const spinnerElem = document.getElementById(leetCode.progressSpinnerElementId);
+        if (spinnerElem) spinnerElem.remove();
+        return;
+      }
+
       const probStats = leetCode.parseStats();
       if (!probStats) {
         throw new Error('Could not get submission stats');
@@ -1689,7 +1731,7 @@ const loader = (leetCode, suffix) => {
       uploadState.uploading = false;
       leetCode.markUploadFailed();
       clearInterval(intervalId);
-      console.log(err);
+      console.error('[LeetHub] Upload failed:', err?.message ?? err, err);
     }
   }, 1000);
 };
